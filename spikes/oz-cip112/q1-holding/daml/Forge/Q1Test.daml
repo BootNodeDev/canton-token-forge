@@ -1,0 +1,101 @@
+module Forge.Q1Test where
+
+import DA.Assert
+import DA.Foldable (forA_)
+import DA.List (sort, sortOn)
+import DA.TextMap qualified as TextMap
+import Daml.Script
+
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.TokenStandard.Utils
+
+import Forge.Holding
+
+view2 : Party -> V2.Account -> Decimal -> V2.HoldingView
+view2 admin account amount = V2.HoldingView with
+  account
+  instrumentId = V2.InstrumentId with admin; id = "FORGE"
+  amount
+  lock = None
+  meta = emptyMetadata
+
+mint : Party -> V2.Account -> Decimal -> Script (ContractId ForgeHolding)
+mint admin account amount =
+  submit (actAs (accountParties admin account) <> actAs admin) $
+    createCmd ForgeHolding with holding = view2 admin account amount
+
+-- A basic account (owner only, no provider, empty id): what Forge has today.
+-- Holdings created by OpenZeppelin's split body are visible through both
+-- interfaces, the V1 view has the owner and no extra metadata, and upcasting
+-- it back gives the V2 view exactly.
+test_basicAccount : Script ()
+test_basicAccount = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  cid <- mint admin (basicAccount alice) 100.0
+  parts <- submit alice $ exerciseCmd cid ForgeHolding_Split with amounts = [40.0, 60.0]
+  length parts === 2
+
+  v1s <- queryInterface @V1.Holding alice
+  v2s <- queryInterface @V2.Holding alice
+  let v1Views = [v | (_, Some v) <- v1s]
+      v2Views = [v | (_, Some v) <- v2s]
+  sort (map (.amount) v1Views) === [40.0, 60.0]
+  sort (map fst v1s) === sort (map (coerceInterfaceContractId . fst) v2s)
+  forA_ v1Views $ \v -> do
+    v.owner === alice
+    v.instrumentId === V1.InstrumentId with admin; id = "FORGE"
+    v.meta === emptyMetadata
+  forA_ (zip (sortOn (.amount) v1Views) (sortOn (.amount) v2Views)) $ \(v1, v2) ->
+    (upcast v1 : V2.HoldingView) === v2
+
+-- A provider-managed account with a non-empty id. V1 reports the owner,
+-- and carries the provider and the account id in two metadata keys, from
+-- which upcast recovers the V2 account.
+test_providerAccount : Script ()
+test_providerAccount = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  bank <- allocateParty "bank"
+  let account = V2.Account with owner = Some alice; provider = Some bank; id = "acc-7"
+  _ <- mint admin account 10.0
+
+  [(_, Some v1)] <- queryInterface @V1.Holding alice
+  v1.owner === alice
+  TextMap.size v1.meta.values === 2
+  (upcast v1 : V2.HoldingView).account === account
+
+  -- The provider sees the same holding, reported as alice's.
+  [(_, Some vb)] <- queryInterface @V1.Holding bank
+  vb.owner === alice
+
+  -- V1 has no provider, but the provider is a controller here: the owner
+  -- alone cannot move the holding, which is all a V1 wallet acting for the
+  -- owner can do.
+  [(cid, _)] <- query @ForgeHolding alice
+  submitMustFail alice $ exerciseCmd cid ForgeHolding_Split with amounts = [4.0, 6.0]
+  _ <- submit (actAs alice <> actAs bank) $ exerciseCmd cid ForgeHolding_Split with amounts = [4.0, 6.0]
+  pure ()
+
+-- Two accounts of the same owner look like one owner's holdings to V1,
+-- told apart only by the metadata key.
+test_twoAccountsOneOwner : Script ()
+test_twoAccountsOneOwner = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  _ <- mint admin (basicAccount alice) 1.0
+  _ <- mint admin (V2.Account with owner = Some alice; provider = None; id = "savings") 2.0
+  v1s <- queryInterface @V1.Holding alice
+  let vs = [v | (_, Some v) <- v1s]
+  map (.owner) vs === [alice, alice]
+  sort (map (TextMap.size . (.values) . (.meta)) vs) === [0, 1]
+
+-- A special (ownerless) account cannot hold, so V1 never shows the
+-- placeholder owner for a holding.
+test_specialAccountRejected : Script ()
+test_specialAccountRejected = do
+  admin <- allocateParty "admin"
+  let special = V2.Account with owner = None; provider = None; id = "mint"
+  submitMustFail admin $ createCmd ForgeHolding with holding = view2 admin special 1.0

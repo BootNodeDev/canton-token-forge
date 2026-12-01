@@ -1,0 +1,36 @@
+module Forge.Holding where
+
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.TokenStandard.Utils
+
+import OpenZeppelin.Token.Cip112.Utils.Holding
+import OpenZeppelin.Token.Cip112.V1.Base (withTempEventLog)
+
+-- Stores the V2 view, as OpenZeppelin's TokenHolding and Splice's
+-- TestTokenV2 do, and derives the V1 view from it with Splice's downcast.
+template ForgeHolding with
+    holding : V2.HoldingView
+  where
+    signatory holding.instrumentId.admin, accountParties holding.instrumentId.admin holding.account
+    observer lockHolders holding.lock
+    ensure isValidHoldingView holding
+
+    choice ForgeHolding_Split : [ContractId V2.Holding]
+      with
+        amounts : [Decimal]
+      controller accountParties holding.instrumentId.admin holding.account
+      do holdingSplitImpl (forgeHoldingOps holding.instrumentId.admin)
+           (toInterfaceContractId self) holding this amounts
+
+    interface instance V1.Holding for ForgeHolding where
+      view = downcast holding
+
+    interface instance V2.Holding for ForgeHolding where
+      view = holding
+
+forgeHoldingOps : Party -> HoldingOps ForgeHolding
+forgeHoldingOps admin = holdingOpsFor @ForgeHolding
+  (\_ v -> toInterfaceContractId <$> create ForgeHolding with holding = v)
+  (withTempEventLog admin)
+  (const [])

@@ -1,0 +1,4 @@
+# Keeps dpm from resolving these prototypes through the repo root's
+# multi-package.yaml, which does not list them.
+packages:
+  - q1-holding
