@@ -21,6 +21,7 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 ./q6-toolchain/try-bump.sh             # needs SDK 3.4.11 as well; works on a throwaway copy of the repo
 ./q7-upgrade/probe.sh                  # needs gh, curl and jq; starts and stops a sandbox per candidate
 ./q8-licensing/check.sh                # read-only; run after q4-extras and q7-upgrade
+./q9-git-deps/probe.sh                 # needs the repo's npm run setup, SDKs 3.4.11 and 3.5.8; fetches dpm 1.1.3
 ```
 
 ## Contents
@@ -81,3 +82,8 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   evidence: the license files and SPDX headers upstream ships, the
   third-party packages inside the Q4 DAR and the released 0.0.1 DAR, and a
   check that the prototypes copy no upstream code in substance.
+- `q9-git-deps/`: Q9. A script that swaps the repo's vendored Splice DARs for
+  `dpm` git dependencies and checks the outcome: a byte-identical Forge DAR
+  and a passing suite on SDK 3.5.8, refusals on SDK 3.4.11 and for the
+  structured mapping, the Q1 prototype on Splice 0.8.3 through an alias, and
+  a consumer taking Forge's released DAR as a GitHub release asset.
