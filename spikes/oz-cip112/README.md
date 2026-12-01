@@ -16,6 +16,7 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 ./fetch-deps.sh                       # clones and builds OpenZeppelin, fetches the Splice V1 DARs into .deps/
 (cd q1-holding && LANG=C.UTF-8 dpm test)
 (cd q2-transfer && LANG=C.UTF-8 dpm test)
+(cd q3-events && LANG=C.UTF-8 dpm test)     # also re-runs the Q2 tests, see below
 ```
 
 ## Contents
@@ -34,3 +35,11 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   show the failure. The tests cover V1 accept, reject and withdraw, another
   account of the same owner, a provider-managed account, the missing V1
   one-step path, and a V1 accept of a mint offer.
+- `q3-events/`: Q3. Checks that the V1 flows of the Q2 prototype feed
+  OpenZeppelin's V2 `EventLog`: in every V1 transaction, each holding
+  created is the output of exactly one `EventLog_HoldingsChange` and each
+  holding archived is the input of exactly one. It also runs one transfer
+  through V1 and one through V2 and compares their events. The Q2 modules
+  are symlinked in because the Q2 DAR did not expose its test module to
+  this package, as a data-dependency or as a dependency, so `dpm test` here
+  runs the Q2 tests too.

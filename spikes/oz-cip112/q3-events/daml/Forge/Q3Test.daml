@@ -1,0 +1,222 @@
+module Forge.Q3Test where
+
+import DA.Assert
+import DA.List (sort)
+import DA.Optional (optionalToList)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, hours, seconds)
+import Daml.Script
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils hiding (fromAnyContractId)
+
+import OpenZeppelin.Token.Cip112.Utils.Holding (mkHoldingView)
+
+import Forge.Holding
+import Forge.Rules
+import Forge.Transfer
+import Forge.Q2Test
+
+-- Tree inspection
+------------------
+
+-- The event-log host is created and archived inside the transaction, so the
+-- tree is the only place an emitted event can be read.
+holdingsChangeEvents : TransactionTree -> [TransferEventsV2.EventLog_HoldingsChange]
+holdingsChangeEvents tree = concatMap eventsIn tree.rootEvents
+
+eventsIn : TreeEvent -> [TransferEventsV2.EventLog_HoldingsChange]
+eventsIn (CreatedEvent _) = []
+eventsIn (ExercisedEvent ex) =
+  optionalToList (fromAnyChoice @TransferEventsV2.EventLog ex.argument)
+    <> concatMap eventsIn ex.childEvents
+
+-- Every `ForgeHolding` the tree creates, and every one it archives. Script's
+-- tree does not say whether an exercise consumed its contract, but the
+-- OpenZeppelin bodies consume a holding only through `consumeByArchive`, so
+-- an `Archive` exercise on a holding id is exactly the set of archives.
+holdingCreates, holdingArchives : TransactionTree -> [ContractId HoldingV2.Holding]
+holdingCreates tree = concatMap createsIn tree.rootEvents
+holdingArchives tree = concatMap archivesIn tree.rootEvents
+
+createsIn : TreeEvent -> [ContractId HoldingV2.Holding]
+createsIn (CreatedEvent c) = map toInterfaceContractId (optionalToList (fromAnyContractId @ForgeHolding c.contractId))
+createsIn (ExercisedEvent ex) = concatMap createsIn ex.childEvents
+
+archivesIn : TreeEvent -> [ContractId HoldingV2.Holding]
+archivesIn (CreatedEvent _) = []
+archivesIn (ExercisedEvent ex) =
+  (if ex.choice == "Archive"
+    then map toInterfaceContractId (optionalToList (fromAnyContractId @ForgeHolding ex.contractId))
+    else [])
+  <> concatMap archivesIn ex.childEvents
+
+-- The CIP-0112 invariant: every holding created in the transaction is the
+-- output of exactly one event, every holding archived is the input of
+-- exactly one, and no event names a holding the transaction did not touch.
+-- Comparing sorted lists catches a double emission as well as a missing one.
+assertCovered : TransactionTree -> Script [TransferEventsV2.EventLog_HoldingsChange]
+assertCovered tree = do
+  let evs = holdingsChangeEvents tree
+  sort (concatMap (.outputHoldingCids) evs) === sort (holdingCreates tree)
+  sort (concatMap (.inputHoldingCids) evs) === sort (holdingArchives tree)
+  pure evs
+
+reason : TransferEventsV2.EventLog_HoldingsChange -> Optional Text
+reason ev = TextMap.lookup reasonMetaKey ev.extraArgs.meta.values
+
+-- An event without its contract ids, for comparing two runs of the same
+-- flow: the counts stay, the ids go.
+data Shape = Shape with
+    admin : Party
+    account : HoldingV2.Account
+    inputs : Int
+    outputs : Int
+    legs : [TransferEventsV2.TransferLegSide]
+    observers : [Party]
+    extraArgs : ExtraArgs
+  deriving (Eq, Show)
+
+shape : TransferEventsV2.EventLog_HoldingsChange -> Shape
+shape ev = Shape with
+  admin = ev.admin
+  account = ev.account
+  inputs = length ev.inputHoldingCids
+  outputs = length ev.outputHoldingCids
+  legs = ev.transferLegSides
+  observers = ev.observers
+  extraArgs = ev.extraArgs
+
+-- Submission helpers
+---------------------
+
+createdInstruction : TransactionTree -> ContractId V1.TransferInstruction
+createdInstruction tree = case concatMap instructionsIn tree.rootEvents of
+  [cid] -> toInterfaceContractId cid
+  cids -> error ("expected one new instruction, got " <> show (length cids))
+
+instructionsIn : TreeEvent -> [ContractId ForgeTransferInstruction]
+instructionsIn (CreatedEvent c) = optionalToList (fromAnyContractId @ForgeTransferInstruction c.contractId)
+instructionsIn (ExercisedEvent ex) = concatMap instructionsIn ex.childEvents
+
+v1FactoryTree : World -> V1.Transfer -> Script TransactionTree
+v1FactoryTree w t = submitTree (actAs t.sender <> disclose w.rulesDisclosure) (v1TransferCmd w t)
+
+v2FactoryTree : World -> V1.Transfer -> Script TransactionTree
+v2FactoryTree w t =
+  submitTree (actAs t.sender <> disclose w.rulesDisclosure) $
+    exerciseCmd (toInterfaceContractId @V2.TransferFactory w.rulesCid) V2.TransferFactory_Transfer with
+      actors = [t.sender]; transfer = upcast t; extraArgs = emptyExtraArgs
+
+v1Tree : World -> Party -> ContractId V1.TransferInstruction -> (ContractId V1.TransferInstruction -> Commands a) -> Script TransactionTree
+v1Tree w party cid cmd = do
+  ds <- lockedDisclosures w cid
+  submitTree (actAs party <> discloseMany ds) (cmd cid)
+
+v2AcceptTree : World -> Party -> ContractId V1.TransferInstruction -> Script TransactionTree
+v2AcceptTree w party cid = do
+  ds <- lockedDisclosures w cid
+  submitTree (actAs party <> discloseMany ds) $
+    exerciseCmd (coerceInterfaceContractId @V2.TransferInstruction cid) V2.TransferInstruction_Accept with
+      actors = [party]; extraArgs = emptyExtraArgs
+
+-- Tests
+--------
+
+-- Every V1 entry point that moves holdings, each in its own transaction:
+-- factory with change, accept, reject, withdraw, a self-transfer that
+-- completes at once, and the accept of a mint offer. Each tree passes the
+-- coverage check, and the events are the ones the V2 bodies document.
+test_v1FlowsFeedEventLog : Script ()
+test_v1FlowsFeedEventLog = do
+  w <- setup TransientCopy
+  let aliceAcct = basicAccount w.alice
+      bobAcct = basicAccount w.bob
+
+  input <- mint w aliceAcct 100.0
+  t <- v1Transfer w w.alice w.bob 30.0 [input] emptyMetadata
+  factory <- v1FactoryTree w t
+  [lockEv] <- assertCovered factory
+  lockEv.account === aliceAcct
+  length lockEv.outputHoldingCids === 2
+  reason lockEv === Some "lock holdings for transfer"
+
+  acceptTree <- v1Tree w w.bob (createdInstruction factory) accept
+  [out, inn] <- assertCovered acceptTree
+  (out.account, inn.account) === (aliceAcct, bobAcct)
+  map (.side) out.transferLegSides === [TransferEventsV2.SenderSide]
+  map (.side) inn.transferLegSides === [TransferEventsV2.ReceiverSide]
+  (reason out, reason inn) === (Some "transfer completed", Some "transfer completed")
+  assertMsg "the receiver is an informee of its own event" (w.bob `elem` inn.observers)
+
+  a <- mint w aliceAcct 10.0
+  b <- mint w aliceAcct 20.0
+  ta <- v1Transfer w w.alice w.bob 10.0 [a] emptyMetadata
+  tb <- v1Transfer w w.alice w.bob 20.0 [b] emptyMetadata
+  fa <- v1FactoryTree w ta
+  fb <- v1FactoryTree w tb
+  _ <- assertCovered fa
+  _ <- assertCovered fb
+  rejectTree <- v1Tree w w.bob (createdInstruction fa) reject
+  withdrawTree <- v1Tree w w.alice (createdInstruction fb) withdraw
+  [rejectEv] <- assertCovered rejectTree
+  [withdrawEv] <- assertCovered withdrawTree
+  reason rejectEv === Some "transfer rejected"
+  reason withdrawEv === Some "transfer withdrawn"
+
+  c <- mint w aliceAcct 10.0
+  tc <- v1Transfer w w.alice w.alice 4.0 [c] emptyMetadata
+  selfTree <- v1FactoryTree w tc
+  [selfEv] <- assertCovered selfTree
+  map (.side) selfEv.transferLegSides === [TransferEventsV2.SenderSide, TransferEventsV2.ReceiverSide]
+
+  now <- getTime
+  passTime (seconds 1)
+  offer <- submit w.admin $ exerciseCmd w.rulesCid ForgeRules_OfferMint with
+    receiver = bobAcct
+    instrumentId = "FORGE"
+    amount = 25.0
+    requestedAt = now
+    executeBefore = now `addRelTime` hours 1
+  mintTree <- submitTree w.bob (accept (coerceInterfaceContractId offer))
+  -- The sender side is the mint account, which `logHoldingsChange` skips.
+  [mintEv] <- assertCovered mintTree
+  mintEv.account === bobAcct
+  reason mintEv === Some "tokens minted"
+
+-- The same transfer run once through V1 and once through V2 emits the same
+-- events, ids aside, at both steps.
+test_v1EventsMatchV2 : Script ()
+test_v1EventsMatchV2 = do
+  w <- setup TransientCopy
+  x <- mint w (basicAccount w.alice) 100.0
+  y <- mint w (basicAccount w.alice) 100.0
+  tx <- v1Transfer w w.alice w.bob 30.0 [x] emptyMetadata
+  ty <- v1Transfer w w.alice w.bob 30.0 [y] emptyMetadata
+
+  f1 <- v1FactoryTree w tx
+  f2 <- v2FactoryTree w ty
+  e1 <- assertCovered f1
+  e2 <- assertCovered f2
+  map shape e1 === map shape e2
+
+  a1 <- v1Tree w w.bob (createdInstruction f1) accept
+  a2 <- v2AcceptTree w w.bob (createdInstruction f2)
+  d1 <- assertCovered a1
+  d2 <- assertCovered a2
+  map shape d1 === map shape d2
+
+-- The check only holds for holdings that pass through OpenZeppelin's
+-- bodies. A holding Forge creates on its own, like this fixture's mint,
+-- reaches no event, so every Forge choice that creates or archives a
+-- holding outside them (faucet, direct mint, burn-mint) has to emit itself.
+test_holdingOutsideBodiesHasNoEvent : Script ()
+test_holdingOutsideBodiesHasNoEvent = do
+  w <- setup TransientCopy
+  tree <- submitTree (actAs [w.admin, w.alice]) $
+    createCmd ForgeHolding with holding = mkHoldingView w.admin (basicAccount w.alice) "FORGE" 5.0 None
+  length (holdingCreates tree) === 1
+  holdingsChangeEvents tree === []

@@ -3,3 +3,4 @@
 packages:
   - q1-holding
   - q2-transfer
+  - q3-events

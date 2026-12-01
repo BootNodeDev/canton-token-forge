@@ -1,0 +1,21 @@
+sdk-version: 3.5.8
+name: forge-on-oz-q3
+source: daml
+version: 0.0.1
+dependencies:
+  - daml-prim
+  - daml-stdlib
+  - daml-script
+data-dependencies:
+  - ../.deps/oz/packages/token/token-cip112-types-v1/.daml/dist/openzeppelin-token-cip112-types-v1-0.1.0.dar
+  - ../.deps/oz/packages/token/token-cip112-utils/.daml/dist/openzeppelin-token-cip112-utils-0.1.0.dar
+  - ../.deps/oz/packages/token/token-cip112-v1/.daml/dist/openzeppelin-token-cip112-v1-0.1.0.dar
+  - ../.deps/oz/dars/vendor/splice-api-token-metadata-v1-1.0.0.dar
+  - ../.deps/oz/dars/vendor/splice-api-token-holding-v2-1.0.0.dar
+  - ../.deps/oz/dars/vendor/splice-api-token-transfer-events-v2-1.0.0.dar
+  - ../.deps/oz/dars/vendor/splice-api-token-transfer-instruction-v2-1.0.0.dar
+  - ../.deps/oz/dars/vendor/splice-token-standard-utils-2.0.0.dar
+  - ../.deps/splice/daml/dars/splice-api-token-holding-v1-1.0.0.dar
+  - ../.deps/splice/daml/dars/splice-api-token-transfer-instruction-v1-1.0.0.dar
+build-options:
+  - --target=2.1
