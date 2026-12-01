@@ -20,6 +20,7 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 (cd q4-extras && LANG=C.UTF-8 dpm test)
 ./q6-toolchain/try-bump.sh             # needs SDK 3.4.11 as well; works on a throwaway copy of the repo
 ./q7-upgrade/probe.sh                  # needs gh, curl and jq; starts and stops a sandbox per candidate
+./q8-licensing/check.sh                # read-only; run after q4-extras and q7-upgrade
 ```
 
 ## Contents
@@ -75,3 +76,8 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   a new package name, and 0.0.1 rebuilt on SDK 3.5.8. It ends with a
   contract created under 0.0.1 split by OpenZeppelin's body after the
   in-place upgrade.
+- `q8-licensing/`: Q8. A paper answer on the notices Forge owes once it
+  bundles OpenZeppelin's packages, with a read-only script that prints the
+  evidence: the license files and SPDX headers upstream ships, the
+  third-party packages inside the Q4 DAR and the released 0.0.1 DAR, and a
+  check that the prototypes copy no upstream code in substance.
