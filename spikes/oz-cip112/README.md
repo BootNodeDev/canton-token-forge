@@ -18,6 +18,7 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 (cd q2-transfer && LANG=C.UTF-8 dpm test)
 (cd q3-events && LANG=C.UTF-8 dpm test)     # also re-runs the Q2 tests, see below
 (cd q4-extras && LANG=C.UTF-8 dpm test)
+./q6-toolchain/try-bump.sh             # needs SDK 3.4.11 as well; works on a throwaway copy of the repo
 ```
 
 ## Contents
@@ -60,3 +61,8 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   two registry instances with separate admin parties, the disclosures each
   endpoint makes per family, and what the V1 and V2 endpoints return for an
   OpenZeppelin instrument.
+- `q6-toolchain/`: Q6. A script that moves a throwaway copy of the repo to
+  SDK 3.5.8 and Splice 0.8.3, then runs the production build, the Daml
+  suite, the consumer smoke test, and a consumer still on SDK 3.4.11
+  against the new DAR. Its README lists every file the move touches and
+  the digest the install action needs.
