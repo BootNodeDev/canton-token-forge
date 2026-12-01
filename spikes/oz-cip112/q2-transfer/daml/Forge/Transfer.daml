@@ -1,0 +1,74 @@
+module Forge.Transfer where
+
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils
+
+import OpenZeppelin.Token.Cip112.TypesV1
+import OpenZeppelin.Token.Cip112.Utils.Holding
+import OpenZeppelin.Token.Cip112.Utils.Transfer
+
+import Forge.Holding
+
+-- How the V1 choices reach OpenZeppelin's bodies. Both exist so the tests
+-- can show why the direct route fails.
+data V1Wiring
+  = Direct
+    -- ^ Pass the V1 choice's own contract id. The V1 choices are consuming,
+    -- so the contract is already archived when OpenZeppelin's body archives
+    -- it again.
+  | TransientCopy
+    -- ^ Create a copy of the instruction inside the V1 choice and hand
+    -- OpenZeppelin's body the copy's id to archive. The copy is created and
+    -- archived in the same transaction, so it never reaches the active set.
+  deriving (Eq, Show)
+
+template ForgeTransferInstruction with
+    state : TransferInstructionState
+    v1Wiring : V1Wiring
+  where
+    signatory state.transfer.instrumentId.admin, senderParties state.transfer
+    observer receiverParties state.transfer
+    ensure isValidTransferInstructionState state
+
+    interface instance V2.TransferInstruction for ForgeTransferInstruction where
+      view = transferInstructionView state
+      transferInstruction_acceptExtraObservers _ = observer this
+      transferInstruction_rejectExtraObservers _ = observer this
+      transferInstruction_withdrawExtraObservers _ = observer this
+      transferInstruction_acceptImpl self arg = transferAcceptImpl (opsFor state) self state arg
+      transferInstruction_rejectImpl self arg = transferRejectImpl (opsFor state) self state arg
+      transferInstruction_withdrawImpl self arg = transferWithdrawImpl (opsFor state) self state arg
+
+    interface instance V1.TransferInstruction for ForgeTransferInstruction where
+      view = downcast (transferInstructionView state)
+      transferInstruction_acceptImpl = transferInstructionV1_acceptDefaultImplUsingV2 (toInterface this)
+        (\self arg -> withV1TxHistory state.transfer <$> viaV1 this self (\cid -> transferAcceptImpl (opsFor state) cid state arg))
+      transferInstruction_rejectImpl = transferInstructionV1_rejectDefaultImplUsingV2 (toInterface this)
+        (\self arg -> viaV1 this self (\cid -> transferRejectImpl (opsFor state) cid state arg))
+      transferInstruction_withdrawImpl = transferInstructionV1_withdrawDefaultImplUsingV2 (toInterface this)
+        (\self arg -> viaV1 this self (\cid -> transferWithdrawImpl (opsFor state) cid state arg))
+      transferInstruction_updateImpl = transferInstructionV1_updateDefaultImplUsingV2
+
+opsFor : TransferInstructionState -> HoldingOps ForgeHolding
+opsFor s = forgeHoldingOps s.transfer.instrumentId.admin
+
+-- Runs an OpenZeppelin instruction body from inside a V1 choice, choosing
+-- which contract id the body archives.
+viaV1
+  : ForgeTransferInstruction -> ContractId V2.TransferInstruction
+  -> (ContractId V2.TransferInstruction -> Update V2.TransferInstructionResult)
+  -> Update V2.TransferInstructionResult
+viaV1 this self body = case this.v1Wiring of
+  Direct -> body self
+  TransientCopy -> do
+    copy <- create this
+    body (toInterfaceContractId copy)
+
+-- V1 wallets read the tx-kind, sender and receiver keys off the accept
+-- result; OpenZeppelin's result carries only the transfer's own metadata.
+withV1TxHistory : V2.Transfer -> V2.TransferInstructionResult -> V2.TransferInstructionResult
+withV1TxHistory transfer result = result with meta = transferAcceptanceTxHistoryV1ToMeta transfer result.meta
+
+createInstruction : V1Wiring -> CreateTransferInstruction
+createInstruction v1Wiring s = toInterfaceContractId <$> create ForgeTransferInstruction with state = s; v1Wiring

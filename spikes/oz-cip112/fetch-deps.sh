@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetches OpenZeppelin canton-contracts at the pinned commit and builds its
-# three token packages, then sparse-fetches the Splice V1 holding DAR that
+# three token packages, then sparse-fetches the Splice V1 interface DARs that
 # OpenZeppelin does not vendor. Everything lands in .deps/, next to this script.
 set -euo pipefail
 
@@ -33,7 +33,7 @@ git -C "$deps/splice" fetch -q --depth 1 origin "refs/tags/$SPLICE_TAG"
 git -C "$deps/splice" checkout -q FETCH_HEAD
 
 # OpenZeppelin vendors Splice's V2 DARs from this same tag; a mismatch would
-# mean the V1 DAR below and the V2 DARs it is mixed with come from different
+# mean the V1 DARs below and the V2 DARs they are mixed with come from different
 # releases.
 cmp "$deps/splice/daml/dars/splice-token-standard-utils-2.0.0.dar" \
     "$deps/oz/dars/vendor/splice-token-standard-utils-2.0.0.dar"

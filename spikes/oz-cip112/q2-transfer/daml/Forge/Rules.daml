@@ -1,0 +1,45 @@
+module Forge.Rules where
+
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils
+
+import OpenZeppelin.Token.Cip112.TypesV1
+import OpenZeppelin.Token.Cip112.Utils.Registry (offerMintImpl)
+import OpenZeppelin.Token.Cip112.Utils.Transfer
+
+import Forge.Holding
+import Forge.Transfer
+
+-- One factory, two interfaces. V1 goes through Splice's adapter, which
+-- upcasts the V1 transfer and calls the V2 method below with the V1 sender
+-- as the only actor.
+template ForgeRules with
+    config : RegistryConfig
+    v1Wiring : V1Wiring
+  where
+    signatory config.admin
+
+    interface instance V1.TransferFactory for ForgeRules where
+      view = V1.TransferFactoryView with admin = config.admin; meta = emptyMetadata
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl = transferFactoryV1_transferDefaultImplUsingV2 (toInterface this)
+
+    interface instance V2.TransferFactory for ForgeRules where
+      view = V2.TransferFactoryView with admin = config.admin; meta = emptyMetadata
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferExtraObservers = transferFactoryV2_privateAsset_transferExtraObserversDefaultImpl
+      transferFactory_transferImpl _self arg =
+        transferFactoryImpl config (forgeHoldingOps config.admin) (createInstruction v1Wiring) arg
+
+    nonconsuming choice ForgeRules_OfferMint : ContractId V2.TransferInstruction
+      with
+        receiver : HoldingV2.Account
+        instrumentId : Text
+        amount : Decimal
+        requestedAt : Time
+        executeBefore : Time
+      controller config.admin
+      do offerMintImpl config (createInstruction v1Wiring) receiver instrumentId amount requestedAt executeBefore "mint"

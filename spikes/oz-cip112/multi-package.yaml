@@ -2,3 +2,4 @@
 # multi-package.yaml, which does not list them.
 packages:
   - q1-holding
+  - q2-transfer

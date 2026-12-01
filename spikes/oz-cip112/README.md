@@ -13,8 +13,9 @@ repo's SDK, so a pull request from this branch would fail it.
 Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 
 ```bash
-./fetch-deps.sh                       # clones and builds OpenZeppelin, fetches the Splice V1 holding DAR into .deps/
-cd q1-holding && LANG=C.UTF-8 dpm test
+./fetch-deps.sh                       # clones and builds OpenZeppelin, fetches the Splice V1 DARs into .deps/
+(cd q1-holding && LANG=C.UTF-8 dpm test)
+(cd q2-transfer && LANG=C.UTF-8 dpm test)
 ```
 
 ## Contents
@@ -24,3 +25,12 @@ cd q1-holding && LANG=C.UTF-8 dpm test
   implements V1 `Holding` with Splice's `downcast`. The tests cover a basic
   account, a provider-managed account, two accounts of one owner, and a
   special account.
+- `q2-transfer/`: Q2. A rules contract with both transfer factories and a
+  transfer instruction with both interfaces, all delegating to
+  OpenZeppelin's transfer bodies. V1 goes through Splice's
+  `...V1...DefaultImplUsingV2` adapters. The V1 instruction choices are
+  consuming and OpenZeppelin's bodies archive the instruction themselves, so
+  the V1 path hands them a transient copy; the `Direct` wiring is kept to
+  show the failure. The tests cover V1 accept, reject and withdraw, another
+  account of the same owner, a provider-managed account, the missing V1
+  one-step path, and a V1 accept of a mint offer.

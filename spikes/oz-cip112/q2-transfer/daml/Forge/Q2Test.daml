@@ -1,0 +1,265 @@
+module Forge.Q2Test where
+
+import DA.Assert
+import DA.List (sort)
+import DA.Optional (fromSome)
+import DA.TextMap qualified as TextMap
+import DA.Time (addRelTime, hours, days, seconds)
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils
+-- The account metadata keys, the receiver key and the V1 placeholder party
+-- are not re-exported by the public module.
+import Splice.TokenStandard.Utils.Internal.Conversions (accountIdMetaKey, providerMetaKey, specialAccountOwnerStubV1)
+
+import OpenZeppelin.Token.Cip112.TypesV1
+import OpenZeppelin.Token.Cip112.Utils.Holding (mkHoldingView)
+
+import Forge.Holding
+import Forge.Rules
+import Forge.Transfer
+
+emptyExtraArgs : ExtraArgs
+emptyExtraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+data World = World with
+    admin : Party
+    alice : Party
+    bob : Party
+    bank : Party
+    rulesCid : ContractId ForgeRules
+    rulesDisclosure : Disclosure
+
+setup : V1Wiring -> Script World
+setup v1Wiring = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  bank <- allocateParty "bank"
+  rulesCid <- submit admin $ createCmd ForgeRules with
+    config = RegistryConfig with admin; maxTTL = days 2; lockGrace = hours 2
+    v1Wiring
+  Some rulesDisclosure <- queryDisclosure @ForgeRules admin rulesCid
+  pure World with ..
+
+mint : World -> HoldingV2.Account -> Decimal -> Script (ContractId HoldingV2.Holding)
+mint w account amount = do
+  cid <- submit (actAs w.admin <> actAs (accountParties w.admin account)) $
+    createCmd ForgeHolding with holding = mkHoldingView w.admin account "FORGE" amount None
+  pure (toInterfaceContractId cid)
+
+v1Transfer : World -> Party -> Party -> Decimal -> [ContractId HoldingV2.Holding] -> Metadata -> Script V1.Transfer
+v1Transfer w sender receiver amount inputs meta = do
+  now <- getTime
+  passTime (seconds 1)
+  pure V1.Transfer with
+    sender
+    receiver
+    amount
+    instrumentId = HoldingV1.InstrumentId with admin = w.admin; id = "FORGE"
+    requestedAt = now
+    executeBefore = now `addRelTime` hours 1
+    inputHoldingCids = map coerceInterfaceContractId inputs
+    meta
+
+v1TransferCmd : World -> V1.Transfer -> Commands V1.TransferInstructionResult
+v1TransferCmd w transfer =
+  exerciseCmd (toInterfaceContractId @V1.TransferFactory w.rulesCid) V1.TransferFactory_Transfer with
+    expectedAdmin = w.admin
+    transfer
+    extraArgs = emptyExtraArgs
+
+v1Submit : World -> [Party] -> V1.Transfer -> Script V1.TransferInstructionResult
+v1Submit w parties transfer =
+  submit (actAs parties <> disclose w.rulesDisclosure) (v1TransferCmd w transfer)
+
+pendingCid : V1.TransferInstructionResult -> ContractId V1.TransferInstruction
+pendingCid r = case r.output of
+  V1.TransferInstructionResult_Pending cid -> cid
+  other -> error ("expected a pending instruction, got " <> show other)
+
+-- What the registry serves a receiver: the instruction's locked holdings.
+lockedDisclosures : World -> ContractId V1.TransferInstruction -> Script [Disclosure]
+lockedDisclosures w cid = do
+  Some instr <- queryContractId w.admin (fromInterfaceContractId @ForgeTransferInstruction (coerceInterfaceContractId @V2.TransferInstruction cid))
+  forA instr.state.lockedHoldingCids $ \h ->
+    fromSome <$> queryDisclosure @ForgeHolding w.admin (fromInterfaceContractId h)
+
+v1Exercise : World -> Party -> ContractId V1.TransferInstruction -> (ContractId V1.TransferInstruction -> Commands a) -> Script a
+v1Exercise w party cid cmd = do
+  ds <- lockedDisclosures w cid
+  submit (actAs party <> discloseMany ds) (cmd cid)
+
+accept, reject, withdraw : ContractId V1.TransferInstruction -> Commands V1.TransferInstructionResult
+accept cid = exerciseCmd cid V1.TransferInstruction_Accept with extraArgs = emptyExtraArgs
+reject cid = exerciseCmd cid V1.TransferInstruction_Reject with extraArgs = emptyExtraArgs
+withdraw cid = exerciseCmd cid V1.TransferInstruction_Withdraw with extraArgs = emptyExtraArgs
+
+v1Amounts : Party -> Script [(Decimal, Bool)]
+v1Amounts p = do
+  hs <- queryInterface @HoldingV1.Holding p
+  pure (sort [(v.amount, v.lock /= None) | (_, Some v) <- hs, v.owner == p])
+
+-- The happy path a V1 wallet drives: transfer, see a pending instruction it
+-- can read through V1, accept through V1. The accept result carries the V1
+-- tx-history keys, and no instruction (original or transient copy) is left.
+test_v1TwoStepAccept : Script ()
+test_v1TwoStepAccept = do
+  w <- setup TransientCopy
+  input <- mint w (basicAccount w.alice) 100.0
+  t <- v1Transfer w w.alice w.bob 30.0 [input] emptyMetadata
+  r <- v1Submit w [w.alice] t
+  let cid = pendingCid r
+  map coerceInterfaceContractId r.senderChangeCids === r.senderChangeCids
+  v1Amounts w.alice >>= (=== [(30.0, True), (70.0, False)])
+
+  Some iv <- queryInterfaceContractId @V1.TransferInstruction w.bob cid
+  iv.transfer.sender === w.alice
+  iv.transfer.receiver === w.bob
+  iv.status === V1.TransferPendingReceiverAcceptance
+
+  done <- v1Exercise w w.bob cid accept
+  case done.output of
+    V1.TransferInstructionResult_Completed [_] -> pure ()
+    other -> fail ("expected completed, got " <> show other)
+  TextMap.lookup txKindMetaKey done.meta.values === Some "transfer"
+  TextMap.lookup senderMetaKey done.meta.values === Some (partyToText w.alice)
+  TextMap.lookup receiverMetaKey done.meta.values === Some (partyToText w.bob)
+  v1Amounts w.bob >>= (=== [(30.0, False)])
+  v1Amounts w.alice >>= (=== [(70.0, False)])
+  query @ForgeTransferInstruction w.admin >>= (=== []) . map snd
+
+-- Handing OpenZeppelin's bodies the V1 choice's own id fails on all three
+-- choices: the consuming V1 choice already archived the instruction.
+test_v1DirectWiringFails : Script ()
+test_v1DirectWiringFails = do
+  w <- setup Direct
+  input <- mint w (basicAccount w.alice) 100.0
+  t <- v1Transfer w w.alice w.bob 30.0 [input] emptyMetadata
+  cid <- pendingCid <$> v1Submit w [w.alice] t
+  dsBob <- lockedDisclosures w cid
+  submitMustFail (actAs w.bob <> discloseMany dsBob) (accept cid)
+  submitMustFail (actAs w.bob <> discloseMany dsBob) (reject cid)
+  submitMustFail (actAs w.alice <> discloseMany dsBob) (withdraw cid)
+  -- The V2 choices take the same bodies and work, since a V2 choice on
+  -- this interface is non-consuming and leaves the archive to the body.
+  _ <- submit (actAs w.bob <> discloseMany dsBob) $
+    exerciseCmd (coerceInterfaceContractId @V2.TransferInstruction cid) V2.TransferInstruction_Accept with
+      actors = [w.bob]; extraArgs = emptyExtraArgs
+  v1Amounts w.bob >>= (=== [(30.0, False)])
+
+test_v1RejectAndWithdraw : Script ()
+test_v1RejectAndWithdraw = do
+  w <- setup TransientCopy
+  a <- mint w (basicAccount w.alice) 10.0
+  b <- mint w (basicAccount w.alice) 20.0
+  ta <- v1Transfer w w.alice w.bob 10.0 [a] emptyMetadata
+  tb <- v1Transfer w w.alice w.bob 20.0 [b] emptyMetadata
+  ca <- pendingCid <$> v1Submit w [w.alice] ta
+  cb <- pendingCid <$> v1Submit w [w.alice] tb
+  v1Amounts w.alice >>= (=== [(10.0, True), (20.0, True)])
+  ra <- v1Exercise w w.bob ca reject
+  rb <- v1Exercise w w.alice cb withdraw
+  ra.output === V1.TransferInstructionResult_Failed
+  rb.output === V1.TransferInstructionResult_Failed
+  v1Amounts w.alice >>= (=== [(10.0, False), (20.0, False)])
+  v1Amounts w.bob >>= (=== [])
+
+-- V1 cannot name an account, so a plain V1 transfer is from the owner's
+-- basic account and OpenZeppelin refuses an input from another account of
+-- the same owner. Splice's upcast reads the sender's account id from the
+-- transfer metadata, which is how a V1 client can still spend from it.
+test_v1OtherAccountOfSameOwner : Script ()
+test_v1OtherAccountOfSameOwner = do
+  w <- setup TransientCopy
+  let savings = HoldingV2.Account with owner = Some w.alice; provider = None; id = "savings"
+  input <- mint w savings 50.0
+  plain <- v1Transfer w w.alice w.bob 5.0 [input] emptyMetadata
+  submitMustFail (actAs w.alice <> disclose w.rulesDisclosure) (v1TransferCmd w plain)
+
+  let viaMeta = Metadata with values = TextMap.fromList [(accountIdMetaKey "sender", "savings")]
+  tagged <- v1Transfer w w.alice w.bob 5.0 [input] viaMeta
+  cid <- pendingCid <$> v1Submit w [w.alice] tagged
+  Some iv <- queryInterfaceContractId @V2.TransferInstruction w.alice (coerceInterfaceContractId cid)
+  iv.transfer.sender === savings
+  _ <- v1Exercise w w.bob cid accept
+  v1Amounts w.bob >>= (=== [(5.0, False)])
+
+-- A provider-managed holding cannot move through V1 at all, not even with
+-- the provider co-submitting: the V1 factory's controller is the sender
+-- alone and Splice's adapter passes `actors = [sender]`. The same transfer
+-- through V2 with both account parties as actors works.
+test_v1ProviderAccount : Script ()
+test_v1ProviderAccount = do
+  w <- setup TransientCopy
+  let managed = HoldingV2.Account with owner = Some w.alice; provider = Some w.bank; id = ""
+      viaMeta = Metadata with values = TextMap.fromList [(providerMetaKey "sender", partyToText w.bank)]
+  input <- mint w managed 50.0
+  t <- v1Transfer w w.alice w.bob 5.0 [input] viaMeta
+  submitMustFail (actAs w.alice <> disclose w.rulesDisclosure) (v1TransferCmd w t)
+  submitMustFail (actAs [w.alice, w.bank] <> disclose w.rulesDisclosure) (v1TransferCmd w t)
+
+  r <- submit (actAs [w.alice, w.bank] <> disclose w.rulesDisclosure) $
+    exerciseCmd (toInterfaceContractId @V2.TransferFactory w.rulesCid) V2.TransferFactory_Transfer with
+      actors = [w.alice, w.bank]
+      transfer = upcast t
+      extraArgs = emptyExtraArgs
+  case r.output of
+    V2.TransferInstructionResult_Pending _ -> pure ()
+    other -> fail ("expected pending, got " <> show other)
+
+-- V1 has no one-step path to another party: the receiver's authority never
+-- reaches the factory body, so the transfer stays pending even when the
+-- receiver co-submits. V2 completes it in one step with both as actors.
+-- A V1 self-transfer does complete at once.
+test_v1NoOneStep : Script ()
+test_v1NoOneStep = do
+  w <- setup TransientCopy
+  a <- mint w (basicAccount w.alice) 10.0
+  b <- mint w (basicAccount w.alice) 10.0
+  c <- mint w (basicAccount w.alice) 10.0
+  ta <- v1Transfer w w.alice w.bob 10.0 [a] emptyMetadata
+  ra <- v1Submit w [w.alice, w.bob] ta
+  _ <- pure (pendingCid ra)
+
+  rb <- submit (actAs [w.alice, w.bob] <> disclose w.rulesDisclosure) $
+    exerciseCmd (toInterfaceContractId @V2.TransferFactory w.rulesCid) V2.TransferFactory_Transfer with
+      actors = [w.alice, w.bob]
+      transfer = (upcast ta : V2.Transfer) with inputHoldingCids = [b]
+      extraArgs = emptyExtraArgs
+  case rb.output of
+    V2.TransferInstructionResult_Completed [_] -> pure ()
+    other -> fail ("expected completed, got " <> show other)
+
+  tc <- v1Transfer w w.alice w.alice 10.0 [c] emptyMetadata
+  rc <- v1Submit w [w.alice] tc
+  case rc.output of
+    V1.TransferInstructionResult_Completed [_] -> pure ()
+    other -> fail ("expected completed, got " <> show other)
+
+-- OpenZeppelin mints by offer. A V1 wallet sees the offer with Splice's
+-- placeholder party as sender, can accept it, and the result is tagged as a
+-- mint for V1 history.
+test_v1AcceptsMintOffer : Script ()
+test_v1AcceptsMintOffer = do
+  w <- setup TransientCopy
+  now <- getTime
+  passTime (seconds 1)
+  offer <- submit w.admin $ exerciseCmd w.rulesCid ForgeRules_OfferMint with
+    receiver = basicAccount w.bob
+    instrumentId = "FORGE"
+    amount = 25.0
+    requestedAt = now
+    executeBefore = now `addRelTime` hours 1
+  let cid = coerceInterfaceContractId @V1.TransferInstruction offer
+  Some iv <- queryInterfaceContractId @V1.TransferInstruction w.bob cid
+  iv.transfer.sender === specialAccountOwnerStubV1
+  iv.status === V1.TransferPendingReceiverAcceptance
+  r <- submit w.bob (accept cid)
+  TextMap.lookup txKindMetaKey r.meta.values === Some "mint"
+  v1Amounts w.bob >>= (=== [(25.0, False)])
