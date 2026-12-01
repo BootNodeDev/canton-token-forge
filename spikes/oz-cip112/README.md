@@ -19,6 +19,7 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 (cd q3-events && LANG=C.UTF-8 dpm test)     # also re-runs the Q2 tests, see below
 (cd q4-extras && LANG=C.UTF-8 dpm test)
 ./q6-toolchain/try-bump.sh             # needs SDK 3.4.11 as well; works on a throwaway copy of the repo
+./q7-upgrade/probe.sh                  # needs gh, curl and jq; starts and stops a sandbox per candidate
 ```
 
 ## Contents
@@ -66,3 +67,11 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   suite, the consumer smoke test, and a consumer still on SDK 3.4.11
   against the new DAR. Its README lists every file the move touches and
   the digest the install action needs.
+- `q7-upgrade/`: Q7. A script that checks six candidate packages against
+  the released `canton-token-forge` 0.0.1, with the compiler's upgrade check
+  and by uploading each to a sandbox participant that holds 0.0.1: a
+  rewrite under the old name, the old package with the new modules beside
+  it, the old `Token` extended in place (whose sources are in `inplace/`),
+  a new package name, and 0.0.1 rebuilt on SDK 3.5.8. It ends with a
+  contract created under 0.0.1 split by OpenZeppelin's body after the
+  in-place upgrade.

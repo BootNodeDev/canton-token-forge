@@ -1,0 +1,123 @@
+module Canton.TokenForge.Token where
+
+import DA.List (unique)
+import DA.Optional (isNone, optionalToList)
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.MetadataV1 (Metadata, emptyMetadata)
+import Splice.TokenStandard.Utils (downcast)
+import OpenZeppelin.Token.Cip112.Utils.Holding (holdingOpsFor, holdingSplitImpl, HoldingOps)
+import OpenZeppelin.Token.Cip112.V1.Base (withTempEventLog)
+
+-- | The 0.0.1 `Token`, extended in place so that OpenZeppelin's bodies can
+-- create and consume it. The three trailing fields are optional, which is the
+-- only kind of field SCU lets an upgrade add, and a contract created under
+-- 0.0.1 reads them as None: a basic account, unlocked, so both of its views
+-- are what 0.0.1 reported.
+template Token
+  with
+    admin : Party
+    owner : Party
+    instrumentId : Text
+    amount : Decimal
+    meta : Metadata
+    accountProvider : Optional Party
+    accountId : Optional Text
+    lock : Optional HoldingV2.Lock
+  where
+    signatory admin, owner, optionalToList accountProvider
+    observer optional [] (.holders) lock
+    ensure amount > 0.0 && optional True (isNone . (.expiresAfter)) lock
+
+    -- A choice added by the upgrade that runs an OpenZeppelin body on this
+    -- template, so the probe exercises `createHolding` and the archive of
+    -- the consumed input on Token itself.
+    choice Token_Split : [ContractId HoldingV2.Holding]
+      with
+        amounts : [Decimal]
+      controller owner :: optionalToList accountProvider
+      do holdingSplitImpl (tokenOps admin) (toInterfaceContractId self) (tokenView this) this amounts
+
+    interface instance HoldingV1.Holding for Token where
+      view = downcast (tokenView this)
+
+    interface instance HoldingV2.Holding for Token where
+      view = tokenView this
+
+tokenView : Token -> HoldingV2.HoldingView
+tokenView t = HoldingV2.HoldingView with
+  account = HoldingV2.Account with
+    owner = Some t.owner
+    provider = t.accountProvider
+    id = optional "" identity t.accountId
+  instrumentId = HoldingV2.InstrumentId with admin = t.admin; id = t.instrumentId
+  amount = t.amount
+  lock = t.lock
+  meta = t.meta
+
+-- | The inverse of `tokenView` for an owned account. An empty account id is
+-- stored as None so a basic-account holding has the same payload whether
+-- 0.0.1's `mkToken` or OpenZeppelin's `createHolding` made it.
+tokenFromView : HoldingV2.HoldingView -> Optional Token
+tokenFromView v = do
+  owner <- v.account.owner
+  pure Token with
+    admin = v.instrumentId.admin
+    owner
+    instrumentId = v.instrumentId.id
+    amount = v.amount
+    meta = v.meta
+    accountProvider = v.account.provider
+    accountId = if v.account.id == "" then None else Some v.account.id
+    lock = v.lock
+
+tokenOps : Party -> HoldingOps Token
+tokenOps admin = holdingOpsFor @Token
+  (\_ v -> case tokenFromView v of
+    None -> abort "a Token needs an owned account"
+    Some t -> toInterfaceContractId <$> create t)
+  (withTempEventLog admin)
+  (const [])
+
+-- | Construct a Token holding. Centralizes creation so metadata is threaded
+-- consistently across every mint, transfer, and unlock site.
+mkToken : Party -> Party -> Text -> Decimal -> Metadata -> Token
+mkToken admin owner instrumentId amount meta =
+  Token with
+    admin; owner; instrumentId; amount; meta
+    accountProvider = None; accountId = None; lock = None
+
+-- The remainder is 0.0.1's module, plus a lock check: 0.0.1 kept locked
+-- funds in a separate template, so its spend paths never looked for one.
+
+fetchInputs : Party -> Text -> [ContractId HoldingV1.Holding] -> Update [(ContractId Token, Token)]
+fetchInputs admin instrumentId cids = do
+  assertMsg "input holdings must not contain duplicates" (unique cids)
+  forA cids \hcid -> do
+    optToken <- fetchFromInterface @Token hcid
+    case optToken of
+      None -> abort "input holding is not a spendable Token (locked or foreign)"
+      Some (tcid, token) -> do
+        assertMsg "input holding must belong to this instrument" (token.admin == admin && token.instrumentId == instrumentId)
+        assertMsg "input holding must not be locked" (isNone token.lock)
+        pure (tcid, token)
+
+consumeInputs : Party -> Text -> Party -> [ContractId HoldingV1.Holding] -> Update [Decimal]
+consumeInputs admin instrumentId sender cids = do
+  inputs <- fetchInputs admin instrumentId cids
+  forA inputs \(tcid, token) -> do
+    assertMsg "input holding must be owned by the sender" (token.owner == sender)
+    archive tcid
+    pure token.amount
+
+spendInputs
+  : Party -> Text -> Party -> [ContractId HoldingV1.Holding] -> Decimal -> Update [ContractId HoldingV1.Holding]
+spendInputs admin instrumentId sender cids requiredAmount = do
+  amounts <- consumeInputs admin instrumentId sender cids
+  let total = sum amounts
+  assertMsg "insufficient input amount" (total >= requiredAmount)
+  if total > requiredAmount
+    then do
+      changeCid <- create (mkToken admin sender instrumentId (total - requiredAmount) emptyMetadata)
+      pure [toInterfaceContractId @HoldingV1.Holding changeCid]
+    else pure []

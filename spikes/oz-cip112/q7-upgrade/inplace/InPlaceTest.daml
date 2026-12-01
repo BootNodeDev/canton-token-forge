@@ -1,0 +1,58 @@
+module Canton.TokenForge.InPlaceTest where
+
+import DA.Assert
+import DA.Foldable (forA_)
+import DA.List (sort)
+import DA.TextMap qualified as TextMap
+import Daml.Script
+
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.HoldingV2 qualified as V2
+import Splice.Api.Token.MetadataV1 (Metadata (..), emptyMetadata)
+import Splice.TokenStandard.Utils (upcast)
+
+import Canton.TokenForge.Token
+
+memo : Metadata
+memo = Metadata with values = TextMap.fromList [("forge/memo", "kept")]
+
+-- A Token built the way 0.0.1 builds one reports, through V1, exactly the
+-- view 0.0.1 computed: its owner, no lock, its own metadata and nothing more.
+test_oldShapeKeepsItsV1View : Script ()
+test_oldShapeKeepsItsV1View = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  cid <- submit (actAs admin <> actAs alice) $
+    createCmd (mkToken admin alice "FORGE" 10.0 memo)
+  Some v1 <- queryInterfaceContractId alice (toInterfaceContractId @V1.Holding cid)
+  v1 === V1.HoldingView with
+    owner = alice
+    instrumentId = V1.InstrumentId with admin; id = "FORGE"
+    amount = 10.0
+    lock = None
+    meta = memo
+  Some v2 <- queryInterfaceContractId alice (toInterfaceContractId @V2.Holding cid)
+  v2.account === V2.Account with owner = Some alice; provider = None; id = ""
+
+-- OpenZeppelin's split body, run on Token, recreates it through
+-- `tokenFromView`, so a provider-managed account with an id survives the
+-- round trip and the V1 view upcasts back to the V2 view.
+test_ozBodyOnProviderAccount : Script ()
+test_ozBodyOnProviderAccount = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  bank <- allocateParty "bank"
+  let token = (mkToken admin alice "FORGE" 10.0 emptyMetadata) with
+        accountProvider = Some bank; accountId = Some "savings"
+  cid <- submit (actAs admin <> actAs alice <> actAs bank) $ createCmd token
+  parts <- submit (actAs alice <> actAs bank) $
+    exerciseCmd cid Token_Split with amounts = [4.0, 6.0]
+  length parts === 2
+  tokens <- query @Token alice
+  sort (map (.amount) (map snd tokens)) === [4.0, 6.0]
+  forA_ tokens $ \(tcid, t) -> do
+    t.accountProvider === Some bank
+    t.accountId === Some "savings"
+    Some v1 <- queryInterfaceContractId alice (toInterfaceContractId @V1.Holding tcid)
+    Some v2 <- queryInterfaceContractId alice (toInterfaceContractId @V2.Holding tcid)
+    (upcast v1 : V2.HoldingView) === v2
