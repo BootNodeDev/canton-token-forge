@@ -55,3 +55,8 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   control, a preapproval for another receiver or instrument, an expired or
   not-yet-valid one, a direct exercise without the rules contract, and the
   faucet's event, cap and off switch.
+- `q5-registry/`: Q5. A design sketch only, with no code: how one registry
+  service serves OpenZeppelin's default token and Forge on OpenZeppelin as
+  two registry instances with separate admin parties, the disclosures each
+  endpoint makes per family, and what the V1 and V2 endpoints return for an
+  OpenZeppelin instrument.
