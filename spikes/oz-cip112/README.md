@@ -17,6 +17,7 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
 (cd q1-holding && LANG=C.UTF-8 dpm test)
 (cd q2-transfer && LANG=C.UTF-8 dpm test)
 (cd q3-events && LANG=C.UTF-8 dpm test)     # also re-runs the Q2 tests, see below
+(cd q4-extras && LANG=C.UTF-8 dpm test)
 ```
 
 ## Contents
@@ -43,3 +44,14 @@ Needs `dpm` with SDK 3.5.8 installed (`dpm install 3.5.8`), `git` and network.
   are symlinked in because the Q2 DAR did not expose its test module to
   this package, as a data-dependency or as a dependency, so `dpm test` here
   runs the Q2 tests too.
+- `q4-extras/`: Q4. Forge's preapproved one-step transfer and faucet on
+  OpenZeppelin's bodies, reusing the Q2 holding and instruction modules by
+  symlink. A receiver-signed preapproval, exercised by the rules contract
+  when its id is in the choice context, runs OpenZeppelin's `executeTransfer`
+  with the one-step flag set, so a sender-only transfer (and so any V1
+  transfer) completes in one step. The faucet sits on a per-instrument
+  template and mints through OpenZeppelin's `payReceiver` with the CIP-0112
+  mint account as sender. The tests cover V1 and V2 one-step, the two-step
+  control, a preapproval for another receiver or instrument, an expired or
+  not-yet-valid one, a direct exercise without the rules contract, and the
+  faucet's event, cap and off switch.

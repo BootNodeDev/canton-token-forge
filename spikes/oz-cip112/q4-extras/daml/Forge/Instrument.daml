@@ -1,0 +1,50 @@
+module Forge.Instrument where
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils
+
+import OpenZeppelin.Token.Cip112.Utils.Transfer (payReceiver)
+
+import Forge.Holding
+
+-- Forge's per-instrument metadata and faucet, kept off the rules contract:
+-- OpenZeppelin's `RegistryConfig` is one per admin and names no instrument.
+template ForgeInstrument with
+    admin : Party
+    instrumentId : Text
+    name : Text
+    symbol : Text
+    decimals : Int
+    faucetMaxPerTap : Optional Decimal
+  where
+    signatory admin
+    ensure decimals >= 0 && decimals <= 10
+
+    -- A one-step mint. OpenZeppelin mints only by offer, but its receiver half
+    -- (`payReceiver`) takes any transfer, so a transfer from the CIP-0112 mint
+    -- account creates the holding and logs the same receiver-side event an
+    -- accepted offer would.
+    nonconsuming choice ForgeInstrument_Tap : [ContractId HoldingV2.Holding]
+      with
+        user : Party
+        amount : Decimal
+      controller user
+      do
+        cap <- case faucetMaxPerTap of
+          None -> fail "faucet is not enabled for this instrument"
+          Some c -> pure c
+        require "tap amount must be positive" (amount > 0.0)
+        require "tap amount must not exceed the per-tap cap" (amount <= cap)
+        now <- getTime
+        payReceiver (forgeHoldingOps admin) [] V2.Transfer with
+            sender = mintAccount
+            receiver = basicAccount user
+            amount
+            instrumentId = HoldingV2.InstrumentId with admin; id = instrumentId
+            requestedAt = now
+            executeBefore = now
+            inputHoldingCids = []
+            meta = reasonToMeta "faucet tap" emptyMetadata
+          [] []

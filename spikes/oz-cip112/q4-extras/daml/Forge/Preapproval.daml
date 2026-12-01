@@ -1,0 +1,59 @@
+module Forge.Preapproval where
+
+import DA.Assert (assertDeadlineExceeded, assertWithinDeadline)
+import DA.TextMap qualified as TextMap
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils
+
+import OpenZeppelin.Token.Cip112.TypesV1
+import OpenZeppelin.Token.Cip112.Utils.Transfer (executeTransfer)
+
+import Forge.Holding
+import Forge.Transfer
+
+-- Forge's receiver opt-in, rebuilt on OpenZeppelin's account model. The
+-- receiver's account parties sign it, so exercising it brings their authority
+-- into a transfer they did not submit. That authority is what OpenZeppelin's
+-- one-step path needs, since its factory only completes in one step when the
+-- receiver's account parties are actors.
+template ForgePreapproval with
+    admin : Party
+    instrumentId : Text
+    receiver : HoldingV2.Account
+    validFrom : Time
+    expiresAt : Time
+  where
+    signatory admin, accountParties admin receiver
+    ensure expiresAt > validFrom && isRegularAccount receiver
+
+    -- The sender's authority is lost inside a choice on a contract the sender
+    -- does not sign, so the sender's account parties are controllers here.
+    -- The admin is a controller so that only a rules contract the admin signs
+    -- can exercise it, which is also what makes the `config` argument trusted.
+    nonconsuming choice ForgePreapproval_Send : V2.TransferInstructionResult
+      with
+        config : RegistryConfig
+        actors : [Party]
+        transfer : V2.Transfer
+        context : ChoiceContext
+      controller admin :: actors
+      do
+        requireMatchExpected ("config.admin", config.admin) admin
+        requireMatchExpected ("transfer.receiver", transfer.receiver) receiver
+        requireMatchExpected ("transfer.instrumentId", transfer.instrumentId)
+          (HoldingV2.InstrumentId with admin; id = instrumentId)
+        assertDeadlineExceeded "preapproval validFrom" validFrom
+        assertWithinDeadline "preapproval expiresAt" expiresAt
+        executeTransfer config (forgeHoldingOps admin) context (createInstruction TransientCopy) True transfer
+
+-- Same key as Forge's registry service writes today.
+preapprovalContextKey : Text
+preapprovalContextKey = "canton-token-forge/transfer-preapproval"
+
+lookupPreapproval : ChoiceContext -> Optional (ContractId ForgePreapproval)
+lookupPreapproval ctx = case TextMap.lookup preapprovalContextKey ctx.values of
+  Some (AV_ContractId cid) -> Some (coerceContractId cid)
+  _ -> None

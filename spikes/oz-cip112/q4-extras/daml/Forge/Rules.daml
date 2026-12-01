@@ -1,0 +1,64 @@
+module Forge.Rules where
+
+import DA.List (dedupSort)
+
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils
+
+import OpenZeppelin.Token.Cip112.TypesV1
+import OpenZeppelin.Token.Cip112.Utils.Transfer
+
+import Forge.Holding
+import Forge.Preapproval
+import Forge.Transfer
+
+-- The Q2 rules contract with Forge's preapproved one-step path wrapped around
+-- OpenZeppelin's factory body. V1 reaches it through Splice's adapter, which
+-- forwards the choice context unchanged.
+template ForgeRules with
+    config : RegistryConfig
+  where
+    signatory config.admin
+
+    interface instance V1.TransferFactory for ForgeRules where
+      view = V1.TransferFactoryView with admin = config.admin; meta = emptyMetadata
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferImpl = transferFactoryV1_transferDefaultImplUsingV2 (toInterface this)
+
+    interface instance V2.TransferFactory for ForgeRules where
+      view = V2.TransferFactoryView with admin = config.admin; meta = emptyMetadata
+      transferFactory_publicFetchImpl = publicFetchDefaultImpl this
+      transferFactory_transferExtraObservers = transferFactoryV2_privateAsset_transferExtraObserversDefaultImpl
+      transferFactory_transferImpl _self arg = forgeTransferImpl config arg
+
+    -- The receiver's account parties opt in alone; the admin's authority comes
+    -- from this contract.
+    nonconsuming choice ForgeRules_Preapprove : ContractId ForgePreapproval
+      with
+        receiver : HoldingV2.Account
+        instrumentId : Text
+        validFrom : Time
+        expiresAt : Time
+      controller accountParties config.admin receiver
+      do create ForgePreapproval with admin = config.admin; instrumentId; receiver; validFrom; expiresAt
+
+-- A preapproval in the context turns a sender-only transfer into a one-step
+-- one. A transfer the receiver's account parties already authorize is
+-- one-step without it, so the preapproval is only consulted when they are not
+-- all actors.
+forgeTransferImpl : RegistryConfig -> V2.TransferFactory_Transfer -> Update V2.TransferInstructionResult
+forgeTransferImpl config arg =
+  case lookupPreapproval arg.extraArgs.context of
+    Some pcid | not receiverActs -> do
+      checkActors arg.actors [dedupSort (senderParties arg.transfer)]
+      exercise pcid ForgePreapproval_Send with
+        config
+        actors = arg.actors
+        transfer = arg.transfer
+        context = arg.extraArgs.context
+    _ -> transferFactoryImpl config (forgeHoldingOps config.admin) (createInstruction TransientCopy) arg
+  where
+    receiverActs = all (`elem` arg.actors) (receiverParties arg.transfer)

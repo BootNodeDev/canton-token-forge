@@ -1,0 +1,322 @@
+module Forge.Q4Test where
+
+import DA.Assert
+import DA.List (sort)
+import DA.Optional (optionalToList)
+import DA.Text qualified as T
+import DA.TextMap qualified as TextMap
+import DA.Time (RelTime, addRelTime, hours, days, seconds)
+import Daml.Script
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 qualified as HoldingV1
+import Splice.Api.Token.HoldingV2 qualified as HoldingV2
+import Splice.Api.Token.TransferEventsV2 qualified as TransferEventsV2
+import Splice.Api.Token.TransferInstructionV1 qualified as V1
+import Splice.Api.Token.TransferInstructionV2 qualified as V2
+import Splice.TokenStandard.Utils hiding (fromAnyContractId)
+
+import OpenZeppelin.Token.Cip112.TypesV1
+import OpenZeppelin.Token.Cip112.Utils.Holding (mkHoldingView)
+
+import Forge.Holding
+import Forge.Instrument
+import Forge.Preapproval
+import Forge.Rules
+import Forge.Transfer
+
+-- Setup
+--------
+
+data World = World with
+    admin : Party
+    alice : Party
+    bob : Party
+    carol : Party
+    rulesCid : ContractId ForgeRules
+    rulesDisclosure : Disclosure
+
+setup : Script World
+setup = do
+  admin <- allocateParty "admin"
+  alice <- allocateParty "alice"
+  bob <- allocateParty "bob"
+  carol <- allocateParty "carol"
+  rulesCid <- submit admin $ createCmd ForgeRules with
+    config = RegistryConfig with admin; maxTTL = days 2; lockGrace = hours 2
+  Some rulesDisclosure <- queryDisclosure @ForgeRules admin rulesCid
+  pure World with ..
+
+mint : World -> Party -> Decimal -> Script (ContractId HoldingV2.Holding)
+mint w owner amount = do
+  cid <- submit (actAs [w.admin, owner]) $
+    createCmd ForgeHolding with holding = mkHoldingView w.admin (basicAccount owner) "FORGE" amount None
+  pure (toInterfaceContractId cid)
+
+-- The receiver opts in through the rules contract, as Forge's
+-- `InstrumentConfig_Preapprove` does today.
+preapprove : World -> Party -> Text -> RelTime -> RelTime -> Script (ContractId ForgePreapproval)
+preapprove w receiver instrumentId from to = do
+  now <- getTime
+  submit (actAs receiver <> disclose w.rulesDisclosure) $
+    exerciseCmd w.rulesCid ForgeRules_Preapprove with
+      receiver = basicAccount receiver
+      instrumentId
+      validFrom = now `addRelTime` from
+      expiresAt = now `addRelTime` to
+
+preapprovalArgs : ContractId ForgePreapproval -> ExtraArgs
+preapprovalArgs pcid = ExtraArgs with
+  context = ChoiceContext with
+    values = TextMap.fromList [(preapprovalContextKey, AV_ContractId (coerceContractId pcid))]
+  meta = emptyMetadata
+
+noArgs : ExtraArgs
+noArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+v1Transfer : World -> Party -> Party -> Decimal -> [ContractId HoldingV2.Holding] -> Script V1.Transfer
+v1Transfer w sender receiver amount inputs = do
+  now <- getTime
+  passTime (seconds 1)
+  pure V1.Transfer with
+    sender
+    receiver
+    amount
+    instrumentId = HoldingV1.InstrumentId with admin = w.admin; id = "FORGE"
+    requestedAt = now
+    executeBefore = now `addRelTime` hours 1
+    inputHoldingCids = map coerceInterfaceContractId inputs
+    meta = emptyMetadata
+
+-- What the registry serves the sender: the rules contract, and the
+-- receiver's preapproval when one is in the context.
+disclosuresFor : World -> Optional (ContractId ForgePreapproval) -> Script [Disclosure]
+disclosuresFor w mp = do
+  ps <- forA (optionalToList mp) $ \pcid -> do
+    Some d <- queryDisclosure @ForgePreapproval w.admin pcid
+    pure d
+  pure (w.rulesDisclosure :: ps)
+
+v1Cmd : World -> V1.Transfer -> ExtraArgs -> Commands V1.TransferInstructionResult
+v1Cmd w transfer extraArgs =
+  exerciseCmd (toInterfaceContractId @V1.TransferFactory w.rulesCid) V1.TransferFactory_Transfer with
+    expectedAdmin = w.admin
+    transfer
+    extraArgs
+
+v2Cmd : World -> [Party] -> V1.Transfer -> ExtraArgs -> Commands V2.TransferInstructionResult
+v2Cmd w actors transfer extraArgs =
+  exerciseCmd (toInterfaceContractId @V2.TransferFactory w.rulesCid) V2.TransferFactory_Transfer with
+    actors
+    transfer = upcast transfer
+    extraArgs
+
+v1Tree : World -> V1.Transfer -> Optional (ContractId ForgePreapproval) -> Script TransactionTree
+v1Tree w t mp = do
+  ds <- disclosuresFor w mp
+  submitTree (actAs t.sender <> discloseMany ds) (v1Cmd w t (optional noArgs preapprovalArgs mp))
+
+v1Try : World -> V1.Transfer -> Optional (ContractId ForgePreapproval) -> Script (Either SubmitError V1.TransferInstructionResult)
+v1Try w t mp = do
+  ds <- disclosuresFor w mp
+  trySubmit (actAs t.sender <> discloseMany ds) (v1Cmd w t (optional noArgs preapprovalArgs mp))
+
+v1Amounts : Party -> Script [(Decimal, Bool)]
+v1Amounts p = do
+  hs <- queryInterface @HoldingV1.Holding p
+  pure (sort [(v.amount, v.lock /= None) | (_, Some v) <- hs, v.owner == p])
+
+-- Fails unless the submission was rejected with `needle` in its error.
+-- `submitMustFail` passes on any rejection, including an authorization or
+-- visibility failure the test did not mean to provoke.
+failsWith : Show a => Text -> Either SubmitError a -> Script ()
+failsWith needle r = case r of
+  Left err | needle `T.isInfixOf` show err -> pure ()
+  Left err -> fail ("expected an error containing " <> show needle <> ", got " <> show err)
+  Right a -> fail ("expected a rejection, got " <> show a)
+
+-- Tree inspection, as in Q3
+----------------------------
+
+holdingsChangeEvents : TransactionTree -> [TransferEventsV2.EventLog_HoldingsChange]
+holdingsChangeEvents tree = concatMap eventsIn tree.rootEvents
+
+eventsIn : TreeEvent -> [TransferEventsV2.EventLog_HoldingsChange]
+eventsIn (CreatedEvent _) = []
+eventsIn (ExercisedEvent ex) =
+  optionalToList (fromAnyChoice @TransferEventsV2.EventLog ex.argument)
+    <> concatMap eventsIn ex.childEvents
+
+holdingCreates, holdingArchives : TransactionTree -> [ContractId HoldingV2.Holding]
+holdingCreates tree = concatMap createsIn tree.rootEvents
+holdingArchives tree = concatMap archivesIn tree.rootEvents
+
+createsIn : TreeEvent -> [ContractId HoldingV2.Holding]
+createsIn (CreatedEvent c) = map toInterfaceContractId (optionalToList (fromAnyContractId @ForgeHolding c.contractId))
+createsIn (ExercisedEvent ex) = concatMap createsIn ex.childEvents
+
+archivesIn : TreeEvent -> [ContractId HoldingV2.Holding]
+archivesIn (CreatedEvent _) = []
+archivesIn (ExercisedEvent ex) =
+  (if ex.choice == "Archive"
+    then map toInterfaceContractId (optionalToList (fromAnyContractId @ForgeHolding ex.contractId))
+    else [])
+  <> concatMap archivesIn ex.childEvents
+
+-- Counts creates, so the Q2 transient copy (created and archived in the same
+-- V1 choice) would count too; no V1 instruction choice runs in these tests.
+instructionCreates : TransactionTree -> Int
+instructionCreates tree = length (concatMap instructionsIn tree.rootEvents)
+
+instructionsIn : TreeEvent -> [ContractId ForgeTransferInstruction]
+instructionsIn (CreatedEvent c) = optionalToList (fromAnyContractId @ForgeTransferInstruction c.contractId)
+instructionsIn (ExercisedEvent ex) = concatMap instructionsIn ex.childEvents
+
+assertCovered : TransactionTree -> Script [TransferEventsV2.EventLog_HoldingsChange]
+assertCovered tree = do
+  let evs = holdingsChangeEvents tree
+  sort (concatMap (.outputHoldingCids) evs) === sort (holdingCreates tree)
+  sort (concatMap (.inputHoldingCids) evs) === sort (holdingArchives tree)
+  pure evs
+
+-- Preapproved one-step transfer
+--------------------------------
+
+-- The Q2 gap: a V1 wallet submits as the sender alone, and with the
+-- receiver's preapproval in the context the transfer completes in one step.
+-- No instruction is created, and the events cover every holding.
+test_v1PreapprovedOneStep : Script ()
+test_v1PreapprovedOneStep = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "FORGE" (seconds (-1)) (days 30)
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  tree <- v1Tree w t (Some pcid)
+  instructionCreates tree === 0
+  evs <- assertCovered tree
+  length evs === 2
+  v1Amounts w.alice >>= (=== [(70.0, False)])
+  v1Amounts w.bob >>= (=== [(30.0, False)])
+
+-- The same through V2 with the sender as the only actor.
+test_v2PreapprovedOneStep : Script ()
+test_v2PreapprovedOneStep = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "FORGE" (seconds (-1)) (days 30)
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  ds <- disclosuresFor w (Some pcid)
+  r <- submit (actAs w.alice <> discloseMany ds) (v2Cmd w [w.alice] t (preapprovalArgs pcid))
+  case r.output of
+    V2.TransferInstructionResult_Completed [_] -> pure ()
+    other -> fail ("expected completed, got " <> show other)
+  v1Amounts w.bob >>= (=== [(30.0, False)])
+
+-- Control: without a preapproval the same transfer is the two-step offer.
+test_noPreapprovalIsPending : Script ()
+test_noPreapprovalIsPending = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  tree <- v1Tree w t None
+  instructionCreates tree === 1
+  v1Amounts w.bob >>= (=== [])
+
+-- A preapproval serves the one receiver it names. Bob's preapproval cannot
+-- carry a transfer to Carol.
+test_otherReceiversPreapprovalFails : Script ()
+test_otherReceiversPreapprovalFails = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "FORGE" (seconds (-1)) (days 30)
+  t <- v1Transfer w w.alice w.carol 30.0 [input]
+  v1Try w t (Some pcid) >>= failsWith "transfer.receiver"
+
+test_otherInstrumentsPreapprovalFails : Script ()
+test_otherInstrumentsPreapprovalFails = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "OTHER" (seconds (-1)) (days 30)
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  v1Try w t (Some pcid) >>= failsWith "transfer.instrumentId"
+
+test_expiredPreapprovalFails : Script ()
+test_expiredPreapprovalFails = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "FORGE" (seconds (-1)) (hours 1)
+  passTime (hours 2)
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  v1Try w t (Some pcid) >>= failsWith "preapproval expiresAt"
+
+test_notYetValidPreapprovalFails : Script ()
+test_notYetValidPreapprovalFails = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "FORGE" (hours 1) (days 30)
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  v1Try w t (Some pcid) >>= failsWith "preapproval validFrom"
+
+-- The preapproval only lends the receiver's authority through a rules
+-- contract the admin signs. Exercised directly, the sender lacks the admin's.
+test_preapprovalNeedsTheRulesContract : Script ()
+test_preapprovalNeedsTheRulesContract = do
+  w <- setup
+  input <- mint w w.alice 100.0
+  pcid <- preapprove w w.bob "FORGE" (seconds (-1)) (days 30)
+  t <- v1Transfer w w.alice w.bob 30.0 [input]
+  ds <- disclosuresFor w (Some pcid)
+  r <- trySubmit (actAs w.alice <> discloseMany ds) $ exerciseCmd pcid ForgePreapproval_Send with
+    config = RegistryConfig with admin = w.admin; maxTTL = days 2; lockGrace = hours 2
+    actors = [w.alice]
+    transfer = upcast t
+    context = emptyChoiceContext
+  failsWith "requires authorizers" r
+
+-- Faucet
+---------
+
+data Faucet = Faucet with
+    instrumentCid : ContractId ForgeInstrument
+    disclosure : Disclosure
+
+faucet : World -> Optional Decimal -> Script Faucet
+faucet w cap = do
+  instrumentCid <- submit w.admin $ createCmd ForgeInstrument with
+    admin = w.admin; instrumentId = "FORGE"; name = "Forge"; symbol = "FRG"; decimals = 2
+    faucetMaxPerTap = cap
+  Some disclosure <- queryDisclosure @ForgeInstrument w.admin instrumentCid
+  pure Faucet with ..
+
+tapCmd : Faucet -> Party -> Decimal -> Commands [ContractId HoldingV2.Holding]
+tapCmd f user amount = exerciseCmd f.instrumentCid ForgeInstrument_Tap with user; amount
+
+-- A tap is a one-step mint: one holding, one receiver-side event naming the
+-- mint account as the other side, the same shape an accepted mint offer logs.
+test_faucetTap : Script ()
+test_faucetTap = do
+  w <- setup
+  f <- faucet w (Some 50.0)
+  tree <- submitTree (actAs w.bob <> disclose f.disclosure) (tapCmd f w.bob 40.0)
+  evs <- assertCovered tree
+  case evs of
+    [ev] -> do
+      ev.account === basicAccount w.bob
+      map (.otherside) ev.transferLegSides === [mintAccount]
+      TextMap.lookup reasonMetaKey ev.extraArgs.meta.values === Some "tokens minted"
+    _ -> fail ("expected one event, got " <> show evs)
+  v1Amounts w.bob >>= (=== [(40.0, False)])
+
+test_faucetCapEnforced : Script ()
+test_faucetCapEnforced = do
+  w <- setup
+  f <- faucet w (Some 50.0)
+  trySubmit (actAs w.bob <> disclose f.disclosure) (tapCmd f w.bob 50.01)
+    >>= failsWith "per-tap cap"
+
+test_faucetDisabled : Script ()
+test_faucetDisabled = do
+  w <- setup
+  f <- faucet w None
+  trySubmit (actAs w.bob <> disclose f.disclosure) (tapCmd f w.bob 1.0)
+    >>= failsWith "faucet is not enabled"
